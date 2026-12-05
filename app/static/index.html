@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>datashare</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: sans-serif; background: #15171a; color: #e4e6e8; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; margin-bottom: .5rem; }
+  #crumbs { margin: .5rem 0 1rem; }
+  #drop { border: 2px dashed #4a5058; border-radius: 10px; padding: 1.8rem 1rem; text-align: center; transition: background .15s; }
+  #drop.over { background: #22313f; border-color: #5aa0e0; }
+  #drop button { margin: .6rem .3rem 0; padding: .3rem .8rem; }
+  #status { margin: .6rem 0 0; font-size: .85rem; color: #8a9099; }
+  #uploads { margin: .6rem 0; }
+  .up { margin: .4rem 0; font-size: .85rem; }
+  .bar { height: 5px; background: #2a2e33; border-radius: 3px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: #5aa0e0; }
+  .err { color: #ff7b72; }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+  th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid #2a2e33; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  a { color: #7ab8f5; text-decoration: none; word-break: break-all; }
+  a:hover { text-decoration: underline; }
+  button { background: none; border: 1px solid #4a5058; color: #e4e6e8; border-radius: 5px; cursor: pointer; padding: .15rem .5rem; }
+  button:hover { border-color: #5aa0e0; color: #7ab8f5; }
+  button.del:hover { border-color: #ff7b72; color: #ff7b72; }
+  #empty { color: #8a9099; text-align: center; padding: 1.5rem; }
+  td.num a { margin-right: .6rem; }
+  #preview { width: min(1100px, 94vw); max-height: 92vh; padding: 0; background: #1b1e22; color: #e4e6e8; border: 1px solid #4a5058; border-radius: 10px; }
+  #preview[open] { display: flex; flex-direction: column; }
+  #preview::backdrop { background: rgba(0, 0, 0, .75); }
+  #preview header { display: flex; gap: .8rem; align-items: center; padding: .6rem .8rem; border-bottom: 1px solid #2a2e33; }
+  #previewName { flex: 1; word-break: break-all; }
+  #previewBody { overflow: auto; padding: .8rem; }
+  #previewBody img { display: block; max-width: 100%; max-height: 75vh; margin: 0 auto; }
+  #previewBody pre { margin: 0; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #previewBody p { color: #8a9099; text-align: center; margin: .8rem 0; }
+</style>
+</head>
+<body>
+<h1>datashare</h1>
+<div id="crumbs"></div>
+<div id="drop">
+  Dateien oder Ordner hierher ziehen
+  <div>
+    <button id="pickFiles">Dateien wählen</button>
+    <button id="pickDir">Ordner wählen</button>
+  </div>
+  <div id="status"></div>
+</div>
+<input id="fileInput" type="file" multiple hidden>
+<input id="dirInput" type="file" webkitdirectory hidden>
+<div id="uploads"></div>
+<table>
+  <thead><tr><th>Name</th><th class="num">Größe</th><th class="num">Datum</th><th></th></tr></thead>
+  <tbody id="list"></tbody>
+</table>
+<div id="empty" hidden>Leer.</div>
+<dialog id="preview">
+  <header>
+    <span id="previewName"></span>
+    <a id="previewDownload">Download</a>
+    <button id="previewClose">schließen</button>
+  </header>
+  <div id="previewBody"></div>
+</dialog>
+<script>
+const MAX_PARALLEL = 4;
+const MAX_PREVIEW_BYTES = 500 * 1000;
+const IMAGE_NAME = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
+const drop = document.getElementById("drop");
+const fileInput = document.getElementById("fileInput");
+const dirInput = document.getElementById("dirInput");
+const uploads = document.getElementById("uploads");
+const statusLine = document.getElementById("status");
+const list = document.getElementById("list");
+const empty = document.getElementById("empty");
+const crumbs = document.getElementById("crumbs");
+
+const preview = document.getElementById("preview");
+const previewName = document.getElementById("previewName");
+const previewDownload = document.getElementById("previewDownload");
+const previewBody = document.getElementById("previewBody");
+let previewRequest = null;
+
+const queue = [];
+let active = 0;
+
+function currentParts() {
+  return location.hash
+    .slice(1)
+    .split("/")
+    .filter(Boolean)
+    .map(decodeURIComponent);
+}
+
+function encodePath(parts) {
+  return parts.map(encodeURIComponent).join("/");
+}
+
+function hashFor(parts) {
+  return "#/" + encodePath(parts);
+}
+
+function fileUrl(parts) {
+  return "/files/" + encodePath(parts);
+}
+
+function formatSize(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index++;
+  }
+  return `${index === 0 ? value : value.toFixed(1)} ${units[index]}`;
+}
+
+function renderCrumbs(parts) {
+  crumbs.replaceChildren();
+  const root = document.createElement("a");
+  root.href = "#/";
+  root.textContent = "data";
+  crumbs.append(root);
+  parts.forEach((part, index) => {
+    crumbs.append(" / ");
+    const link = document.createElement("a");
+    link.href = hashFor(parts.slice(0, index + 1));
+    link.textContent = part;
+    crumbs.append(link);
+  });
+}
+
+function cell(text, className) {
+  const td = document.createElement("td");
+  if (className) td.className = className;
+  if (text !== undefined) td.textContent = text;
+  return td;
+}
+
+function message(text) {
+  const paragraph = document.createElement("p");
+  paragraph.textContent = text;
+  return paragraph;
+}
+
+async function readStart(url, signal) {
+  const response = await fetch(url, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error(`Fehler ${response.status}`);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let length = 0;
+  while (length <= MAX_PREVIEW_BYTES) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    length += value.length;
+  }
+  reader.cancel();
+  const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+  return {
+    bytes: bytes.subarray(0, MAX_PREVIEW_BYTES),
+    truncated: bytes.length > MAX_PREVIEW_BYTES,
+  };
+}
+
+// Returns null for binary content.
+function decodeText(bytes, truncated) {
+  // stream: a character cut off at the preview limit is not an error
+  const options = { stream: truncated };
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes, options);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes, options);
+  const isControl = (byte) => byte < 32 && ![9, 10, 12, 13, 27].includes(byte);
+  if (bytes.some(isControl)) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes, options);
+  } catch {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+}
+
+function showImage(url, name) {
+  const image = document.createElement("img");
+  image.alt = name;
+  image.onerror = () => previewBody.replaceChildren(message("Bild kann nicht angezeigt werden."));
+  image.src = url;
+  previewBody.replaceChildren(image);
+}
+
+async function showText(url, signal) {
+  previewBody.replaceChildren(message("Lädt …"));
+  try {
+    const { bytes, truncated } = await readStart(url, signal);
+    const text = decodeText(bytes, truncated);
+    if (signal.aborted) return;
+    if (text === null) {
+      previewBody.replaceChildren(message("Binärdatei, keine Vorschau."));
+      return;
+    }
+    if (text === "") {
+      previewBody.replaceChildren(message("Datei ist leer."));
+      return;
+    }
+    const pre = document.createElement("pre");
+    pre.textContent = text;
+    previewBody.replaceChildren(pre);
+    if (truncated) {
+      previewBody.append(message(`Gekürzt: nur die ersten ${formatSize(MAX_PREVIEW_BYTES)} werden angezeigt.`));
+    }
+  } catch (error) {
+    if (!signal.aborted) previewBody.replaceChildren(message(`Vorschau nicht möglich: ${error.message}`));
+  }
+}
+
+function openPreview(parts) {
+  const name = parts[parts.length - 1];
+  const url = fileUrl(parts);
+  previewRequest?.abort();
+  previewRequest = new AbortController();
+  previewName.textContent = name;
+  previewDownload.href = url;
+  preview.showModal();
+  if (IMAGE_NAME.test(name)) {
+    showImage(url, name);
+  } else {
+    showText(url, previewRequest.signal);
+  }
+}
+
+async function refresh() {
+  const parts = currentParts();
+  renderCrumbs(parts);
+  const response = await fetch("/api/files?path=" + encodeURIComponent(parts.join("/")));
+  if (!response.ok) {
+    location.hash = "#/";
+    return;
+  }
+  const entries = await response.json();
+  list.replaceChildren();
+  empty.hidden = entries.length > 0;
+  for (const entry of entries) {
+    const entryParts = [...parts, entry.name];
+    const isDir = entry.type === "dir";
+    const row = document.createElement("tr");
+    const nameCell = cell();
+    const link = document.createElement("a");
+    link.href = isDir ? hashFor(entryParts) : fileUrl(entryParts);
+    link.textContent = (isDir ? "📁 " : "") + entry.name;
+    if (!isDir) {
+      link.onclick = (event) => {
+        // modified clicks keep the normal link behaviour
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openPreview(entryParts);
+      };
+    }
+    nameCell.append(link);
+    const actions = cell("", "num");
+    const download = document.createElement("a");
+    download.href = fileUrl(entryParts);
+    download.textContent = isDir ? "ZIP" : "Download";
+    actions.append(download);
+    const del = document.createElement("button");
+    del.className = "del";
+    del.textContent = "löschen";
+    del.onclick = async () => {
+      const label = isDir ? `Ordner "${entry.name}" mit Inhalt` : `"${entry.name}"`;
+      if (!confirm(`${label} löschen?`)) return;
+      await fetch(fileUrl(entryParts), { method: "DELETE" });
+      refresh();
+    };
+    actions.append(del);
+    row.append(
+      nameCell,
+      cell(isDir ? "–" : formatSize(entry.size), "num"),
+      cell(new Date(entry.mtime * 1000).toLocaleString("de-DE"), "num"),
+      actions,
+    );
+    list.append(row);
+  }
+}
+
+function updateStatus() {
+  statusLine.textContent =
+    active + queue.length === 0 ? "" : `Upload: ${active} aktiv, ${queue.length} wartend`;
+}
+
+function pump() {
+  while (active < MAX_PARALLEL && queue.length > 0) {
+    const job = queue.shift();
+    active++;
+    sendFile(job.file, job.targetParts).finally(() => {
+      active--;
+      pump();
+      updateStatus();
+      if (active === 0 && queue.length === 0) refresh();
+    });
+  }
+  updateStatus();
+}
+
+function sendFile(file, targetParts) {
+  return new Promise((resolve) => {
+    const item = document.createElement("div");
+    item.className = "up";
+    const label = document.createElement("div");
+    label.textContent = targetParts.join("/");
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const fill = document.createElement("div");
+    bar.append(fill);
+    item.append(label, bar);
+    uploads.append(item);
+
+    const request = new XMLHttpRequest();
+    request.open("PUT", fileUrl(targetParts));
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        fill.style.width = `${(event.loaded / event.total) * 100}%`;
+      }
+    };
+    request.onload = () => {
+      if (request.status === 201) {
+        item.remove();
+      } else {
+        label.textContent = `${targetParts.join("/")}: Fehler ${request.status}`;
+        label.className = "err";
+      }
+      resolve();
+    };
+    request.onerror = () => {
+      label.textContent = `${targetParts.join("/")}: Verbindungsfehler`;
+      label.className = "err";
+      resolve();
+    };
+    request.send(file);
+  });
+}
+
+function enqueue(file, relPath) {
+  const targetParts = [...currentParts(), ...relPath.split("/").filter(Boolean)];
+  queue.push({ file, targetParts });
+}
+
+function readBatch(reader) {
+  return new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+}
+
+function entryFile(entry) {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
+}
+
+async function walkEntry(entry) {
+  if (entry.isFile) {
+    enqueue(await entryFile(entry), entry.fullPath);
+    return;
+  }
+  const reader = entry.createReader();
+  let batch = await readBatch(reader);
+  while (batch.length > 0) {
+    for (const child of batch) await walkEntry(child);
+    batch = await readBatch(reader);
+  }
+}
+
+async function handleDrop(dataTransfer) {
+  const entries = [];
+  for (const item of dataTransfer.items) {
+    const entry = item.webkitGetAsEntry && item.webkitGetAsEntry();
+    if (entry) entries.push(entry);
+  }
+  for (const entry of entries) await walkEntry(entry);
+  pump();
+}
+
+document.getElementById("pickFiles").onclick = () => fileInput.click();
+document.getElementById("pickDir").onclick = () => dirInput.click();
+fileInput.onchange = () => {
+  for (const file of fileInput.files) enqueue(file, file.name);
+  fileInput.value = "";
+  pump();
+};
+dirInput.onchange = () => {
+  for (const file of dirInput.files) enqueue(file, file.webkitRelativePath || file.name);
+  dirInput.value = "";
+  pump();
+};
+
+window.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  drop.classList.add("over");
+});
+window.addEventListener("dragleave", (event) => {
+  if (event.relatedTarget === null) drop.classList.remove("over");
+});
+window.addEventListener("drop", (event) => {
+  event.preventDefault();
+  drop.classList.remove("over");
+  handleDrop(event.dataTransfer);
+});
+document.getElementById("previewClose").onclick = () => preview.close();
+preview.onclick = (event) => {
+  // only clicks on the backdrop target the dialog itself
+  if (event.target === preview) preview.close();
+};
+preview.onclose = () => {
+  // the close event is queued: the dialog may already show the next file
+  if (preview.open) return;
+  previewRequest?.abort();
+  previewBody.replaceChildren();
+};
+window.addEventListener("hashchange", () => {
+  preview.close();
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
